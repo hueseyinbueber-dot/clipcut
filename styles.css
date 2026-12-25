@@ -304,7 +304,7 @@ body {
   box-sizing: border-box;
   transition: border-color .12s;
 }
-.clip-segment.selected { border-color: var(--accent); }
+.clip-segment.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(124,107,255,.35); }
 .clip-segment.reordering { opacity: .85; z-index: 10; cursor: grabbing; }
 .clip-segment.drop-target { border-color: var(--accent-2); }
 
@@ -413,6 +413,27 @@ body {
   font-weight: 600;
 }
 .add-more:hover { text-decoration: underline; }
+
+/* Contextual action bar for the selected clip (Teilen / Löschen) */
+.clip-action-bar {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.clip-action-bar[hidden] { display: none; }
+.clip-action-btn {
+  flex: 1;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.clip-action-btn:hover { border-color: var(--accent); }
+.clip-action-btn.clip-action-danger:hover { border-color: var(--danger); color: var(--danger); }
 
 /* Tools: audio / text — a quick-add row that turns into a panel once set */
 .editor-tools {

@@ -12,6 +12,7 @@ let clips = [];     // { id, file, url, name, duration, width, height, start, en
 let texts = [];     // { id, text, start, end, position, color, size, box }
 let bgAudio = null; // { id, file, url, name, duration, volume } — optional background track
 let nextId = 1;
+let selectedClipId = null; // currently selected clip segment (tap-to-select, CapCut-style)
 
 const masterAudioEl = new Audio();
 masterAudioEl.loop = true;
@@ -42,6 +43,9 @@ const timelineScroll = $("#timeline-scroll");
 const timelineTrack = $("#timeline-track");
 const segmentsLayer = $("#segments-layer");
 const timelinePlayhead = $("#timeline-playhead");
+const clipActionBar = $("#clip-action-bar");
+const splitClipBtn = $("#split-clip-btn");
+const deleteClipBtn = $("#delete-clip-btn");
 const audioInput = $("#audio-input");
 const audioQuickrow = $("#audio-quickrow");
 const panelAudio = $("#panel-audio");
@@ -316,13 +320,18 @@ function renderTimeline() {
     timelineRuler.style.width = "0px";
     masterAudioEl.pause();
     masterAudioEl.currentTime = 0;
+    selectedClipId = null;
+    updateClipActionBar();
     return;
   }
   masterEmpty.hidden = true;
 
+  if (!clips.some((c) => c.id === selectedClipId)) selectedClipId = null;
+
   clips.forEach((clip) => {
     const seg = document.createElement("div");
     seg.className = "clip-segment";
+    if (clip.id === selectedClipId) seg.classList.add("selected");
     seg.dataset.clipId = String(clip.id);
     seg.innerHTML = `
       <div class="segment-handle left" title="Anfang ziehen"></div>
@@ -338,10 +347,33 @@ function renderTimeline() {
   });
 
   layoutTimeline();
+  updateClipActionBar();
   if (!masterPlaying) {
     masterGlobalTime = Math.min(masterGlobalTime, totalDuration());
     seekMasterTo(masterGlobalTime, { resumePlaying: false });
   }
+}
+
+/* ---- Clip selection (tap a clip to select it, CapCut-style) + the
+   contextual action bar (Teilen/Löschen) that appears for the selection ---- */
+
+function selectClip(id) {
+  selectedClipId = id;
+  Array.from(segmentsLayer.children).forEach((el) => {
+    el.classList.toggle("selected", Number(el.dataset.clipId) === id);
+  });
+  updateClipActionBar();
+}
+
+function updateClipActionBar() {
+  clipActionBar.hidden = selectedClipId == null;
+}
+
+function deleteClip(id) {
+  clips = clips.filter((c) => c.id !== id);
+  if (selectedClipId === id) selectedClipId = null;
+  updateEditorVisibility();
+  renderTimeline();
 }
 
 /* ---- Cheap re-layout: called on every drag tick (no DOM rebuild) ---- */
@@ -439,9 +471,7 @@ function wireSegmentInteractions(seg, clip) {
 
   removeBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    clips = clips.filter((c) => c.id !== clip.id);
-    updateEditorVisibility();
-    renderTimeline();
+    deleteClip(clip.id);
   });
 
   dragHandle.addEventListener("pointerdown", (e) => {
@@ -487,24 +517,47 @@ function wireSegmentInteractions(seg, clip) {
   });
 }
 
-/* ---- Scrubbing: click/drag directly on the track background ---- */
+/* ---- Scrubbing: drag directly on the track background to seek. A plain
+   tap (no drag) on a clip instead *selects* it — like CapCut, where tapping
+   a clip highlights it and reveals a Teilen/Löschen action bar instead of
+   moving the playhead. We distinguish "tap" from "drag" by movement
+   distance, deciding only on pointerup so a drag that starts on a clip can
+   still scrub normally. ---- */
+
+let trackPointerDownAt = null; // {x, y} where this pointer went down
+let trackPointerMoved = false;
 
 timelineTrack.addEventListener("pointerdown", (e) => {
   if (e.target.closest(".segment-handle, .segment-drag-handle, .segment-remove")) return;
   if (!clips.length) return;
   pauseMaster();
   scrubbingTrack = true;
+  trackPointerDownAt = { x: e.clientX, y: e.clientY };
+  trackPointerMoved = false;
   timelineTrack.setPointerCapture(e.pointerId);
-  handleScrub(e);
 });
 timelineTrack.addEventListener("pointermove", (e) => {
-  if (scrubbingTrack) handleScrub(e);
+  if (!scrubbingTrack) return;
+  if (!trackPointerMoved && trackPointerDownAt) {
+    const dx = e.clientX - trackPointerDownAt.x;
+    const dy = e.clientY - trackPointerDownAt.y;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) trackPointerMoved = true;
+  }
+  if (trackPointerMoved) handleScrub(e);
 });
 timelineTrack.addEventListener("pointerup", (e) => {
   scrubbingTrack = false;
   try {
     timelineTrack.releasePointerCapture(e.pointerId);
   } catch {}
+  if (!trackPointerMoved) {
+    // A plain tap, not a drag: select the clip under the pointer (or
+    // deselect if it somehow missed every segment) instead of seeking.
+    const hit = document.elementFromPoint(e.clientX, e.clientY);
+    const segEl = hit && hit.closest(".clip-segment");
+    selectClip(segEl ? Number(segEl.dataset.clipId) : null);
+  }
+  trackPointerDownAt = null;
 });
 
 // Keep the timecode ruler horizontally aligned with the filmstrip as the
@@ -513,31 +566,25 @@ timelineScroll.addEventListener("scroll", () => {
   timelineRulerScroll.scrollLeft = timelineScroll.scrollLeft;
 });
 
-// Double-click/double-tap a clip to split it in two at that point, like
-// CapCut's split tool. Delegated on timelineTrack rather than each segment:
-// its own pointerdown handler above calls setPointerCapture for scrubbing,
-// which retargets the browser's synthetic click/dblclick events to
-// timelineTrack itself (and, since the event path is then just the capturing
-// element, it never even bubbles through segmentsLayer) — so a listener
-// anywhere deeper would never fire. elementFromPoint does a real hit-test
-// to find out which segment was actually under the cursor.
-timelineTrack.addEventListener("dblclick", (e) => {
-  const hit = document.elementFromPoint(e.clientX, e.clientY);
-  if (!hit || hit.closest(".segment-handle, .segment-drag-handle, .segment-remove")) return;
-  const segEl = hit.closest(".clip-segment");
-  if (!segEl) return;
-  const clipId = Number(segEl.dataset.clipId);
-  const idx = clips.findIndex((c) => c.id === clipId);
+// "Teilen" (Split): splits the selected clip exactly at the current
+// playhead position, like CapCut's select-then-split tool — rather than
+// guessing a split point from where you clicked.
+splitClipBtn.addEventListener("click", () => {
+  const idx = clips.findIndex((c) => c.id === selectedClipId);
   if (idx === -1) return;
   const clip = clips[idx];
-  const rect = segEl.getBoundingClientRect();
-  const splitAt = clip.start + (e.clientX - rect.left) / PPS;
+  const splitAt = clip.start + (masterGlobalTime - cumulativeStarts[idx]);
   if (splitAt <= clip.start + MIN_CLIP_SEC || splitAt >= clip.end - MIN_CLIP_SEC) return;
   pauseMaster();
   const newClip = { ...clip, id: nextId++, start: splitAt };
   clip.end = splitAt;
   clips.splice(idx + 1, 0, newClip);
+  selectedClipId = null;
   renderTimeline();
+});
+
+deleteClipBtn.addEventListener("click", () => {
+  if (selectedClipId != null) deleteClip(selectedClipId);
 });
 
 function handleScrub(e) {
@@ -856,9 +903,10 @@ async function ensureFFmpeg(onLog) {
   if (ffmpegReady) return ffmpeg;
   ffmpeg = new FFmpeg();
   ffmpeg.on("log", ({ message }) => onLog && onLog(message));
-  // This deployment loads the ~33 MB FFmpeg engine from a public CDN instead
-  // of hosting it in this repo (GitHub's web uploader caps files at 25 MB).
-  // The service worker still precaches it on first visit for offline use.
+  // GitHub Pages deployment: load the ffmpeg-core engine from jsDelivr instead
+  // of self-hosting it (the ~33 MB core.wasm exceeds GitHub's 25MB file-upload
+  // limit via the web uploader). See sw.js for how it's still precached for
+  // offline use after the first visit.
   const baseURL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm";
   await ffmpeg.load({
     coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, "text/javascript"),
@@ -1119,4 +1167,5 @@ async function setupOfflineSupport() {
 updateEditorVisibility();
 updateAudioUI();
 updateTextUI();
+updateClipActionBar();
 setupOfflineSupport();

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>ClipCut — Schneiden · Zusammenfügen · Text</title>
 <meta name="description" content="Schneide, füge Videos zusammen und füge Text hinzu — komplett im Browser, in bis zu 4K." />
-<link rel="stylesheet" href="styles.css?v=8" />
+<link rel="stylesheet" href="styles.css?v=9" />
 <link rel="icon" href="icons/icon-192.png" />
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
 <link rel="manifest" href="manifest.json" />
@@ -78,7 +78,7 @@
   </div>
 
   <div class="editor-timeline">
-    <p class="section-hint">Ziehe an den Rändern eines Clips, um zu schneiden, oder am ⠿-Griff, um die Reihenfolge zu ändern.</p>
+    <p class="section-hint">Tippe einen Clip an, um ihn auszuwählen — dann an der Abspielposition teilen oder löschen. Ziehe an den Rändern, um zu schneiden, oder am ⠿-Griff, um die Reihenfolge zu ändern.</p>
     <div class="timeline-ruler-scroll" id="timeline-ruler-scroll">
       <div class="timeline-ruler" id="timeline-ruler"></div>
     </div>
@@ -87,6 +87,10 @@
         <div class="segments-layer" id="segments-layer"></div>
         <div class="timeline-playhead" id="timeline-playhead"></div>
       </div>
+    </div>
+    <div class="clip-action-bar" id="clip-action-bar" hidden>
+      <button type="button" id="split-clip-btn" class="clip-action-btn">✂ An Abspielposition teilen</button>
+      <button type="button" id="delete-clip-btn" class="clip-action-btn clip-action-danger">🗑 Löschen</button>
     </div>
     <label class="add-more" for="file-input">+ weitere Videos hinzufügen</label>
   </div>
@@ -139,6 +143,6 @@
 
 </div>
 
-<script type="module" src="app.js?v=8"></script>
+<script type="module" src="app.js?v=9"></script>
 </body>
 </html>
