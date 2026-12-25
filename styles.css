@@ -117,9 +117,17 @@ body {
 /* Master preview (shows the combined, as-cut-together sequence) */
 .master-preview {
   position: relative;
-  width: 100%;
-  aspect-ratio: 16 / 9; /* default/fallback; overridden inline per-clip by app.js to match hochkant/breitbild */
-  max-height: 72vh;
+  /* Default 16:9; app.js sets --ar-w/--ar-h per clip to match its real shape
+     (e.g. a hochkant phone video), so the box itself changes shape instead of
+     letterboxing everything into a fixed widescreen frame. The width formula
+     picks whichever is smaller: full panel width, or the width that keeps the
+     box's height within 72vh — so a tall portrait clip shrinks sideways
+     instead of blowing past the viewport height. */
+  --ar-w: 16;
+  --ar-h: 9;
+  aspect-ratio: var(--ar-w) / var(--ar-h);
+  width: min(100%, calc(72vh * var(--ar-w) / var(--ar-h)));
+  margin: 0 auto;
   border-radius: 10px;
   overflow: hidden;
   background: #000;

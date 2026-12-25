@@ -251,7 +251,8 @@ function renderTimeline() {
     masterEmpty.hidden = false;
     masterVideo.removeAttribute("src");
     masterVideo.removeAttribute("data-clip-id");
-    masterPreview.style.aspectRatio = "";
+    masterPreview.style.removeProperty("--ar-w");
+    masterPreview.style.removeProperty("--ar-h");
     masterGlobalTime = 0;
     masterTimeEl.textContent = "0:00.0 / 0:00.0";
     timelinePlayhead.style.left = "0px";
@@ -454,7 +455,8 @@ function clipAtGlobalTime(t) {
 // everything into a fixed 16:9 frame with big black bars.
 function updatePreviewAspect(clip) {
   if (!clip || !clip.width || !clip.height) return;
-  masterPreview.style.aspectRatio = `${clip.width} / ${clip.height}`;
+  masterPreview.style.setProperty("--ar-w", clip.width);
+  masterPreview.style.setProperty("--ar-h", clip.height);
 }
 
 function previewClipAt(clip, localTime) {
