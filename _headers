@@ -1,0 +1,11 @@
+/vendor/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/vendor/core/ffmpeg-core.wasm
+  Content-Type: application/wasm
+
+/sw.js
+  Cache-Control: no-cache

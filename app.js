@@ -1,0 +1,889 @@
+// ClipCut — simple in-browser cut / merge / text-overlay video editor.
+// All processing happens locally via ffmpeg.wasm. Nothing is uploaded anywhere.
+
+import { FFmpeg } from "./vendor/ffmpeg/esm/index.js";
+import { fetchFile, toBlobURL } from "./vendor/util/esm/index.js";
+
+/* ---------------------------------------------------------------------- */
+/* State                                                                  */
+/* ---------------------------------------------------------------------- */
+
+let clips = [];     // { id, file, url, name, duration, width, height, start, end }
+let texts = [];     // { id, text, start, end, position, color, size, box }
+let nextId = 1;
+
+let ffmpeg = null;
+let ffmpegReady = false;
+
+/* ---------------------------------------------------------------------- */
+/* DOM refs                                                               */
+/* ---------------------------------------------------------------------- */
+
+const $ = (sel) => document.querySelector(sel);
+
+const fileInput = $("#file-input");
+const dropzone = $("#dropzone");
+const panelClips = $("#panel-clips");
+const panelText = $("#panel-text");
+const panelExport = $("#panel-export");
+const masterVideo = $("#master-video");
+const masterEmpty = $("#master-empty");
+const masterPlayBtn = $("#master-play-btn");
+const masterTimeEl = $("#master-time");
+const timelineScroll = $("#timeline-scroll");
+const timelineTrack = $("#timeline-track");
+const segmentsLayer = $("#segments-layer");
+const timelinePlayhead = $("#timeline-playhead");
+const textListEl = $("#text-list");
+const addTextBtn = $("#add-text-btn");
+const exportBtn = $("#export-btn");
+const qualitySelect = $("#quality-select");
+const crfSelect = $("#crf-select");
+const progressWrap = $("#progress-wrap");
+const progressFill = $("#progress-fill");
+const progressLabel = $("#progress-label");
+const resultEl = $("#result");
+const resultVideo = $("#result-video");
+const downloadLink = $("#download-link");
+
+/* ---------------------------------------------------------------------- */
+/* Helpers                                                                */
+/* ---------------------------------------------------------------------- */
+
+function fmtTime(sec) {
+  if (!isFinite(sec)) return "0:00";
+  const m = Math.floor(sec / 60);
+  const s = (sec % 60).toFixed(1).padStart(4, "0");
+  return `${m}:${s}`;
+}
+
+function loadVideoMeta(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const v = document.createElement("video");
+    v.preload = "metadata";
+    v.muted = true;
+    v.src = url;
+    v.onloadedmetadata = () => {
+      resolve({
+        url,
+        duration: v.duration,
+        width: v.videoWidth || 1920,
+        height: v.videoHeight || 1080,
+      });
+    };
+    v.onerror = () => reject(new Error("Video konnte nicht gelesen werden: " + file.name));
+  });
+}
+
+function escDrawtext(s) {
+  return String(s)
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/:/g, "\\:")
+    .replace(/%/g, "%%");
+}
+
+function showPanelsAsNeeded() {
+  const hasClips = clips.length > 0;
+  panelClips.hidden = !hasClips;
+  panelText.hidden = !hasClips;
+  panelExport.hidden = !hasClips;
+}
+
+function totalDuration() {
+  return clips.reduce((sum, c) => sum + Math.max(0, c.end - c.start), 0);
+}
+
+/* ---------------------------------------------------------------------- */
+/* File intake                                                            */
+/* ---------------------------------------------------------------------- */
+
+async function addFiles(fileList) {
+  const files = Array.from(fileList).filter((f) => f.type.startsWith("video/"));
+  for (const file of files) {
+    try {
+      const meta = await loadVideoMeta(file);
+      const clip = {
+        id: nextId++,
+        file,
+        url: meta.url,
+        name: file.name,
+        duration: meta.duration,
+        width: meta.width,
+        height: meta.height,
+        start: 0,
+        end: meta.duration,
+        filmstripURL: null,
+      };
+      clips.push(clip);
+      showPanelsAsNeeded();
+      renderTimeline();
+      // Generate the filmstrip thumbnail in the background, then re-layout
+      // once it's ready (layout alone is cheap — no DOM rebuild needed).
+      generateFilmstrip(clip)
+        .then(() => layoutTimeline())
+        .catch(() => {});
+    } catch (err) {
+      alert(err.message);
+    }
+  }
+  showPanelsAsNeeded();
+  renderTimeline();
+}
+
+fileInput.addEventListener("change", (e) => {
+  if (e.target.files.length) addFiles(e.target.files);
+  e.target.value = "";
+});
+
+["dragenter", "dragover"].forEach((evt) =>
+  dropzone.addEventListener(evt, (e) => {
+    e.preventDefault();
+    dropzone.classList.add("dragover");
+  })
+);
+["dragleave", "drop"].forEach((evt) =>
+  dropzone.addEventListener(evt, (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("dragover");
+  })
+);
+dropzone.addEventListener("drop", (e) => {
+  if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+});
+
+/* ---------------------------------------------------------------------- */
+/* Master timeline (combined live preview + trim + reorder)               */
+/* ---------------------------------------------------------------------- */
+/*
+ * Design: a single reused <video> (#master-video) plays through all clips
+ * back-to-back, exactly like the final export will look. A horizontal
+ * timeline below it shows one segment per clip, positioned/sized by a fixed
+ * pixel-per-second scale so trimming and reordering are simple pixel math.
+ *
+ * Every clip gets a filmstrip thumbnail (a small sprite of a few frames)
+ * generated once, covering the FULL clip duration. The segment box only
+ * ever shows exactly its *trimmed* width/time range by scaling & positioning
+ * that filmstrip image as a CSS background — so trimming never needs to
+ * regenerate frames, it just updates background-size/position + box width.
+ */
+
+const PPS = 50; // pixels per second on the timeline
+const MIN_CLIP_SEC = 0.2; // smallest allowed trimmed length
+const FILMSTRIP_TILE_W = 80;
+const FILMSTRIP_TILE_H = 45;
+
+let masterGlobalTime = 0;
+let masterPlaying = false;
+let masterCurrentClipIdx = -1;
+let masterRafId = null;
+let cumulativeStarts = []; // [idx] -> seconds where that clip's trimmed range starts on the global timeline
+let scrubbingTrack = false;
+
+function seekVideoTo(video, t) {
+  return new Promise((resolve) => {
+    function onSeeked() {
+      video.removeEventListener("seeked", onSeeked);
+      resolve();
+    }
+    video.addEventListener("seeked", onSeeked);
+    video.currentTime = Math.max(0, Math.min(t, (video.duration || t) - 0.03));
+  });
+}
+
+async function generateFilmstrip(clip) {
+  const frameCount = Math.max(2, Math.min(8, Math.round(clip.duration / 2)));
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  video.src = clip.url;
+  await new Promise((resolve, reject) => {
+    video.onloadedmetadata = resolve;
+    video.onerror = () => reject(new Error("filmstrip meta failed"));
+  });
+
+  const canvas = document.createElement("canvas");
+  canvas.width = FILMSTRIP_TILE_W * frameCount;
+  canvas.height = FILMSTRIP_TILE_H;
+  const ctx = canvas.getContext("2d");
+
+  for (let i = 0; i < frameCount; i++) {
+    const t = (clip.duration * (i + 0.5)) / frameCount;
+    try {
+      await seekVideoTo(video, t);
+      const vw = video.videoWidth || 16;
+      const vh = video.videoHeight || 9;
+      const srcAspect = vw / vh;
+      const dstAspect = FILMSTRIP_TILE_W / FILMSTRIP_TILE_H;
+      let sx, sy, sw, sh;
+      if (srcAspect > dstAspect) {
+        sh = vh;
+        sw = vh * dstAspect;
+        sx = (vw - sw) / 2;
+        sy = 0;
+      } else {
+        sw = vw;
+        sh = vw / dstAspect;
+        sx = 0;
+        sy = (vh - sh) / 2;
+      }
+      ctx.drawImage(video, sx, sy, sw, sh, i * FILMSTRIP_TILE_W, 0, FILMSTRIP_TILE_W, FILMSTRIP_TILE_H);
+    } catch {
+      // skip a frame that failed to seek rather than aborting the whole strip
+    }
+  }
+
+  clip.filmstripURL = canvas.toDataURL("image/jpeg", 0.7);
+  // NOTE: do NOT revoke video.src here — it's clip.url, the same blob URL the
+  // master preview and the rest of the app reuse for this clip's whole lifetime.
+  video.src = "";
+}
+
+/* ---- Full rebuild: called when clips are added/removed/reordered ---- */
+
+function renderTimeline() {
+  segmentsLayer.innerHTML = "";
+
+  if (!clips.length) {
+    masterEmpty.hidden = false;
+    masterVideo.removeAttribute("src");
+    masterVideo.removeAttribute("data-clip-id");
+    masterGlobalTime = 0;
+    masterTimeEl.textContent = "0:00.0 / 0:00.0";
+    timelinePlayhead.style.left = "0px";
+    timelineTrack.style.width = "0px";
+    return;
+  }
+  masterEmpty.hidden = true;
+
+  clips.forEach((clip) => {
+    const seg = document.createElement("div");
+    seg.className = "clip-segment";
+    seg.dataset.clipId = String(clip.id);
+    seg.innerHTML = `
+      <div class="segment-handle left" title="Anfang ziehen"></div>
+      <div class="segment-handle right" title="Ende ziehen"></div>
+      <div class="segment-top-row">
+        <button type="button" class="segment-drag-handle" title="Ziehen zum Umsortieren">⠿</button>
+        <button type="button" class="segment-remove" title="Entfernen">✕</button>
+      </div>
+      <div class="segment-label"></div>
+    `;
+    wireSegmentInteractions(seg, clip);
+    segmentsLayer.appendChild(seg);
+  });
+
+  layoutTimeline();
+  if (!masterPlaying) {
+    masterGlobalTime = Math.min(masterGlobalTime, totalDuration());
+    seekMasterTo(masterGlobalTime, { resumePlaying: false });
+  }
+}
+
+/* ---- Cheap re-layout: called on every drag tick (no DOM rebuild) ---- */
+
+function layoutTimeline() {
+  if (!clips.length) return;
+  let cum = 0;
+  cumulativeStarts = [];
+  clips.forEach((clip, idx) => {
+    cumulativeStarts[idx] = cum;
+    const trimmed = Math.max(0.03, clip.end - clip.start);
+    const seg = segmentsLayer.children[idx];
+    if (seg) {
+      seg.style.left = cum * PPS + "px";
+      seg.style.width = trimmed * PPS + "px";
+      if (clip.filmstripURL) {
+        seg.style.backgroundImage = `url(${clip.filmstripURL})`;
+        seg.style.backgroundSize = `${Math.max(0.2, clip.duration) * PPS}px 100%`;
+        seg.style.backgroundPositionX = -(clip.start * PPS) + "px";
+      }
+      const label = seg.querySelector(".segment-label");
+      if (label) label.textContent = `${fmtTime(trimmed)} · ${clip.name}`;
+    }
+    cum += trimmed;
+  });
+  const total = Math.max(cum, 0.1);
+  timelineTrack.style.width = total * PPS + 4 + "px";
+  masterTimeEl.textContent = `${fmtTime(Math.min(masterGlobalTime, total))} / ${fmtTime(total)}`;
+}
+
+/* ---- Per-segment interactions: trim handles, reorder-drag, remove ---- */
+
+function wireSegmentInteractions(seg, clip) {
+  const leftHandle = seg.querySelector(".segment-handle.left");
+  const rightHandle = seg.querySelector(".segment-handle.right");
+  const dragHandle = seg.querySelector(".segment-drag-handle");
+  const removeBtn = seg.querySelector(".segment-remove");
+
+  function startTrim(side, handleEl) {
+    return (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      pauseMaster();
+      const startX = e.clientX;
+      const initStart = clip.start;
+      const initEnd = clip.end;
+      handleEl.setPointerCapture(e.pointerId);
+
+      function onMove(ev) {
+        const deltaSec = (ev.clientX - startX) / PPS;
+        if (side === "left") {
+          clip.start = Math.min(Math.max(0, initStart + deltaSec), clip.end - MIN_CLIP_SEC);
+        } else {
+          clip.end = Math.max(Math.min(clip.duration, initEnd + deltaSec), clip.start + MIN_CLIP_SEC);
+        }
+        layoutTimeline();
+        previewClipAt(clip, side === "left" ? clip.start : clip.end);
+      }
+      function onUp(ev) {
+        try {
+          handleEl.releasePointerCapture(ev.pointerId);
+        } catch {}
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      }
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    };
+  }
+  leftHandle.addEventListener("pointerdown", startTrim("left", leftHandle));
+  rightHandle.addEventListener("pointerdown", startTrim("right", rightHandle));
+
+  removeBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    clips = clips.filter((c) => c.id !== clip.id);
+    showPanelsAsNeeded();
+    renderTimeline();
+  });
+
+  dragHandle.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    pauseMaster();
+    dragHandle.setPointerCapture(e.pointerId);
+    const startX = e.clientX;
+    const startIdx = clips.findIndex((c) => c.id === clip.id);
+    const snapshot = clips.map((c, i) => {
+      const el = segmentsLayer.children[i];
+      return { left: parseFloat(el.style.left) || 0, width: parseFloat(el.style.width) || 0 };
+    });
+    let targetIdx = startIdx;
+    seg.classList.add("reordering");
+
+    function onMove(ev) {
+      const dx = ev.clientX - startX;
+      seg.style.transform = `translateX(${dx}px)`;
+      const draggedCenter = snapshot[startIdx].left + snapshot[startIdx].width / 2 + dx;
+      let newIdx = snapshot.findIndex((s) => draggedCenter < s.left + s.width / 2);
+      if (newIdx === -1) newIdx = snapshot.length - 1;
+      targetIdx = newIdx;
+      Array.from(segmentsLayer.children).forEach((el, i) => el.classList.toggle("drop-target", i === targetIdx && i !== startIdx));
+    }
+    function onUp(ev) {
+      try {
+        dragHandle.releasePointerCapture(ev.pointerId);
+      } catch {}
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      seg.style.transform = "";
+      seg.classList.remove("reordering");
+      Array.from(segmentsLayer.children).forEach((el) => el.classList.remove("drop-target"));
+      if (targetIdx !== startIdx) {
+        const [moved] = clips.splice(startIdx, 1);
+        clips.splice(targetIdx, 0, moved);
+        renderTimeline();
+      }
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  });
+}
+
+/* ---- Scrubbing: click/drag directly on the track background ---- */
+
+timelineTrack.addEventListener("pointerdown", (e) => {
+  if (e.target.closest(".segment-handle, .segment-drag-handle, .segment-remove")) return;
+  if (!clips.length) return;
+  pauseMaster();
+  scrubbingTrack = true;
+  timelineTrack.setPointerCapture(e.pointerId);
+  handleScrub(e);
+});
+timelineTrack.addEventListener("pointermove", (e) => {
+  if (scrubbingTrack) handleScrub(e);
+});
+timelineTrack.addEventListener("pointerup", (e) => {
+  scrubbingTrack = false;
+  try {
+    timelineTrack.releasePointerCapture(e.pointerId);
+  } catch {}
+});
+
+function handleScrub(e) {
+  const rect = timelineTrack.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const t = Math.max(0, Math.min(totalDuration(), x / PPS));
+  masterGlobalTime = t;
+  seekMasterTo(t, { resumePlaying: false });
+}
+
+/* ---- Master preview playback engine ---- */
+
+function clipAtGlobalTime(t) {
+  let cum = 0;
+  for (let i = 0; i < clips.length; i++) {
+    const clip = clips[i];
+    const trimmed = Math.max(0.03, clip.end - clip.start);
+    const isLast = i === clips.length - 1;
+    if (t < cum + trimmed || isLast) {
+      const localTime = clip.start + Math.max(0, Math.min(trimmed, t - cum));
+      return { clip, idx: i, localTime };
+    }
+    cum += trimmed;
+  }
+  return null;
+}
+
+function previewClipAt(clip, localTime) {
+  pauseMaster();
+  const idx = clips.indexOf(clip);
+  if (idx === -1) return;
+  masterCurrentClipIdx = idx;
+  const setTime = () => {
+    masterVideo.currentTime = localTime;
+  };
+  if (masterVideo.dataset.clipId !== String(clip.id)) {
+    masterVideo.src = clip.url;
+    masterVideo.dataset.clipId = String(clip.id);
+    masterVideo.addEventListener("loadedmetadata", setTime, { once: true });
+  } else {
+    setTime();
+  }
+  const cum = cumulativeStarts[idx] ?? 0;
+  masterGlobalTime = cum + Math.max(0, localTime - clip.start);
+  const total = totalDuration();
+  masterTimeEl.textContent = `${fmtTime(masterGlobalTime)} / ${fmtTime(total)}`;
+  timelinePlayhead.style.left = masterGlobalTime * PPS + "px";
+}
+
+function seekMasterTo(globalTime, { resumePlaying } = {}) {
+  const hit = clipAtGlobalTime(globalTime);
+  if (!hit) return;
+  masterCurrentClipIdx = hit.idx;
+  const applySeek = () => {
+    masterVideo.currentTime = hit.localTime;
+    if (resumePlaying) tryPlayMaster();
+  };
+  if (masterVideo.dataset.clipId !== String(hit.clip.id)) {
+    masterVideo.src = hit.clip.url;
+    masterVideo.dataset.clipId = String(hit.clip.id);
+    masterVideo.addEventListener("loadedmetadata", applySeek, { once: true });
+  } else if (masterVideo.readyState >= 1) {
+    applySeek();
+  } else {
+    masterVideo.addEventListener("loadedmetadata", applySeek, { once: true });
+  }
+  updateMasterUI(globalTime);
+}
+
+function updateMasterUI(t) {
+  const total = totalDuration();
+  masterTimeEl.textContent = `${fmtTime(Math.max(0, t))} / ${fmtTime(total)}`;
+  timelinePlayhead.style.left = Math.max(0, t) * PPS + "px";
+
+  // Auto-scroll to keep the playhead visible during playback.
+  if (masterPlaying) {
+    const playheadPx = t * PPS;
+    const viewLeft = timelineScroll.scrollLeft;
+    const viewRight = viewLeft + timelineScroll.clientWidth;
+    if (playheadPx < viewLeft + 20 || playheadPx > viewRight - 20) {
+      timelineScroll.scrollLeft = Math.max(0, playheadPx - timelineScroll.clientWidth * 0.3);
+    }
+  }
+}
+
+function tryPlayMaster() {
+  // Browsers can block autoplay-with-sound once the call is no longer in the
+  // same synchronous tick as the user gesture (e.g. after a loadedmetadata
+  // callback). Retry muted so the preview always starts playing visually.
+  masterVideo.muted = false;
+  return masterVideo.play().catch(() => {
+    masterVideo.muted = true;
+    return masterVideo.play().catch(() => {});
+  });
+}
+
+function playMaster() {
+  if (!clips.length) return;
+  masterPlaying = true;
+  masterPlayBtn.textContent = "⏸";
+  if (masterGlobalTime >= totalDuration() - 0.02) masterGlobalTime = 0;
+  seekMasterTo(masterGlobalTime, { resumePlaying: true });
+  cancelAnimationFrame(masterRafId);
+  masterRafId = requestAnimationFrame(masterTick);
+}
+
+function pauseMaster() {
+  if (!masterPlaying) return;
+  masterPlaying = false;
+  masterPlayBtn.textContent = "▶";
+  masterVideo.pause();
+  cancelAnimationFrame(masterRafId);
+}
+
+function masterTick() {
+  if (!masterPlaying) return;
+  const clip = clips[masterCurrentClipIdx];
+  if (clip) {
+    const cum = cumulativeStarts[masterCurrentClipIdx] ?? 0;
+    masterGlobalTime = cum + Math.max(0, masterVideo.currentTime - clip.start);
+    if (masterVideo.currentTime >= clip.end - 0.015) {
+      if (masterCurrentClipIdx < clips.length - 1) {
+        masterCurrentClipIdx++;
+        const nextClip = clips[masterCurrentClipIdx];
+        masterVideo.src = nextClip.url;
+        masterVideo.dataset.clipId = String(nextClip.id);
+        masterVideo.addEventListener(
+          "loadedmetadata",
+          () => {
+            masterVideo.currentTime = nextClip.start;
+            if (masterPlaying) tryPlayMaster();
+          },
+          { once: true }
+        );
+      } else {
+        masterGlobalTime = totalDuration();
+        pauseMaster();
+      }
+    }
+  }
+  updateMasterUI(masterGlobalTime);
+  if (masterPlaying) masterRafId = requestAnimationFrame(masterTick);
+}
+
+masterPlayBtn.addEventListener("click", () => {
+  if (masterPlaying) pauseMaster();
+  else playMaster();
+});
+masterVideo.addEventListener("ended", () => {
+  if (masterCurrentClipIdx >= clips.length - 1) {
+    masterGlobalTime = totalDuration();
+    pauseMaster();
+    updateMasterUI(masterGlobalTime);
+  }
+});
+
+/* ---------------------------------------------------------------------- */
+/* Text overlay list                                                      */
+/* ---------------------------------------------------------------------- */
+
+function addTextEntry() {
+  texts.push({
+    id: nextId++,
+    text: "Dein Text hier",
+    start: 0,
+    end: Math.min(3, totalDuration() || 3),
+    position: "bottom",
+    color: "#ffffff",
+    size: "medium",
+    box: true,
+  });
+  renderTexts();
+}
+
+function renderTexts() {
+  textListEl.innerHTML = "";
+  texts.forEach((t) => {
+    const card = document.createElement("div");
+    card.className = "text-card";
+    card.innerHTML = `
+      <div class="text-card-row">
+        <input type="text" class="t-text" value="${t.text.replace(/"/g, "&quot;")}" placeholder="Text eingeben…">
+        <button type="button" class="text-remove" title="Entfernen">✕</button>
+      </div>
+      <div class="text-card-row">
+        <div class="field-group">
+          <label>Start (s)</label>
+          <input type="number" class="t-start" min="0" step="0.1" value="${t.start}" style="width:80px">
+        </div>
+        <div class="field-group">
+          <label>Ende (s)</label>
+          <input type="number" class="t-end" min="0" step="0.1" value="${t.end}" style="width:80px">
+        </div>
+        <div class="field-group">
+          <label>Position</label>
+          <select class="t-position">
+            <option value="top" ${t.position === "top" ? "selected" : ""}>Oben</option>
+            <option value="middle" ${t.position === "middle" ? "selected" : ""}>Mitte</option>
+            <option value="bottom" ${t.position === "bottom" ? "selected" : ""}>Unten</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label>Größe</label>
+          <select class="t-size">
+            <option value="small" ${t.size === "small" ? "selected" : ""}>Klein</option>
+            <option value="medium" ${t.size === "medium" ? "selected" : ""}>Mittel</option>
+            <option value="large" ${t.size === "large" ? "selected" : ""}>Groß</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label>Farbe</label>
+          <input type="color" class="t-color" value="${t.color}">
+        </div>
+        <div class="field-group">
+          <label><input type="checkbox" class="t-box" ${t.box ? "checked" : ""}> Hintergrund</label>
+        </div>
+      </div>
+    `;
+    card.querySelector(".t-text").addEventListener("input", (e) => (t.text = e.target.value));
+    card.querySelector(".t-start").addEventListener("input", (e) => (t.start = parseFloat(e.target.value) || 0));
+    card.querySelector(".t-end").addEventListener("input", (e) => (t.end = parseFloat(e.target.value) || 0));
+    card.querySelector(".t-position").addEventListener("change", (e) => (t.position = e.target.value));
+    card.querySelector(".t-size").addEventListener("change", (e) => (t.size = e.target.value));
+    card.querySelector(".t-color").addEventListener("input", (e) => (t.color = e.target.value));
+    card.querySelector(".t-box").addEventListener("change", (e) => (t.box = e.target.checked));
+    card.querySelector(".text-remove").addEventListener("click", () => {
+      texts = texts.filter((x) => x.id !== t.id);
+      renderTexts();
+    });
+    textListEl.appendChild(card);
+  });
+}
+
+addTextBtn.addEventListener("click", addTextEntry);
+
+/* ---------------------------------------------------------------------- */
+/* ffmpeg.wasm pipeline                                                    */
+/* ---------------------------------------------------------------------- */
+
+async function ensureFFmpeg(onLog) {
+  if (ffmpegReady) return ffmpeg;
+  ffmpeg = new FFmpeg();
+  ffmpeg.on("log", ({ message }) => onLog && onLog(message));
+  // This deployment loads the ~33 MB FFmpeg engine from a public CDN instead
+  // of hosting it in this repo (GitHub's web uploader caps files at 25 MB).
+  // The service worker still precaches it on first visit for offline use.
+  const baseURL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm";
+  await ffmpeg.load({
+    coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, "text/javascript"),
+    wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, "application/wasm"),
+  });
+  ffmpegReady = true;
+  return ffmpeg;
+}
+
+function setProgress(ratio, label) {
+  progressWrap.hidden = false;
+  progressFill.style.width = `${Math.max(0, Math.min(100, ratio * 100))}%`;
+  if (label) progressLabel.textContent = label;
+}
+
+function targetResolution() {
+  const q = qualitySelect.value;
+  if (q === "auto") {
+    let best = clips[0];
+    for (const c of clips) if (c.width * c.height > best.width * best.height) best = c;
+    // keep even numbers (required by yuv420p)
+    return [best.width - (best.width % 2), best.height - (best.height % 2)];
+  }
+  const h = parseInt(q, 10);
+  const w = Math.round((h * 16) / 9);
+  return [w - (w % 2), h - (h % 2)];
+}
+
+function buildDrawtextFilter(targetH) {
+  if (!texts.length) return null;
+  const fontSizePx = { small: 0.035, medium: 0.05, large: 0.075 };
+  const parts = texts
+    .filter((t) => t.text.trim() && t.end > t.start)
+    .map((t) => {
+      const size = Math.round(targetH * (fontSizePx[t.size] || 0.05));
+      let y;
+      if (t.position === "top") y = `h*0.08`;
+      else if (t.position === "middle") y = `(h-text_h)/2`;
+      else y = `h*0.92-text_h`;
+      const boxArgs = t.box ? ":box=1:boxcolor=0x000000@0.45:boxborderw=16" : "";
+      return (
+        `drawtext=fontfile=font.ttf:text='${escDrawtext(t.text)}'` +
+        `:x=(w-text_w)/2:y=${y}:fontsize=${size}:fontcolor=${t.color.replace("#", "0x")}` +
+        `${boxArgs}:enable='between(t,${t.start},${t.end})'`
+      );
+    });
+  return parts.length ? parts.join(",") : null;
+}
+
+async function runExport() {
+  if (!clips.length) return;
+  exportBtn.disabled = true;
+  resultEl.hidden = true;
+  setProgress(0, "Lade Video-Engine … (einmalig, ca. 30 MB)");
+
+  try {
+    const ff = await ensureFFmpeg((msg) => {
+      // keep last ffmpeg log line visible for transparency
+      // console.debug("[ffmpeg]", msg);
+    });
+
+    const crf = crfSelect.value;
+    const [tw, th] = targetResolution();
+    const scaleFilter = `scale=w=${tw}:h=${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1`;
+
+    const n = clips.length;
+    const weightPerClip = texts.length ? 0.65 / n : 0.85 / n;
+    let progress = 0;
+
+    // 1) Trim + normalize each clip
+    const segNames = [];
+    for (let i = 0; i < n; i++) {
+      const clip = clips[i];
+      const inName = `in${i}.mp4`;
+      const outName = `seg${i}.mp4`;
+      const duration = Math.max(0.05, clip.end - clip.start);
+
+      await ff.writeFile(inName, await fetchFile(clip.file));
+
+      const handler = ({ progress: p }) => {
+        setProgress(progress + Math.max(0, Math.min(1, p)) * weightPerClip, `Clip ${i + 1} von ${n} wird geschnitten …`);
+      };
+      ff.on("progress", handler);
+
+      await ff.exec([
+        "-ss", String(clip.start),
+        "-i", inName,
+        "-t", String(duration),
+        "-vf", scaleFilter,
+        "-r", "30",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", crf,
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-ar", "48000",
+        outName,
+      ]);
+
+      ff.off("progress", handler);
+      await ff.deleteFile(inName).catch(() => {});
+      segNames.push(outName);
+      progress += weightPerClip;
+      setProgress(progress, `Clip ${i + 1} von ${n} fertig`);
+    }
+
+    // 2) Concat
+    setProgress(progress, "Füge Clips zusammen …");
+    const listContent = segNames.map((s) => `file '${s}'`).join("\n");
+    await ff.writeFile("list.txt", new TextEncoder().encode(listContent));
+    const mergedName = texts.length ? "merged.mp4" : "final.mp4";
+    await ff.exec(["-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", mergedName]);
+    for (const s of segNames) await ff.deleteFile(s).catch(() => {});
+    progress += 0.15;
+    setProgress(progress, "Clips zusammengefügt");
+
+    // 3) Text overlays (final re-encode pass)
+    let finalName = mergedName;
+    const drawtextFilter = buildDrawtextFilter(th);
+    if (drawtextFilter) {
+      setProgress(progress, "Füge Text hinzu …");
+      const fontBytes = await fetchFile("./assets/font.ttf");
+      await ff.writeFile("font.ttf", fontBytes);
+
+      const handler = ({ progress: p }) => {
+        setProgress(progress + Math.max(0, Math.min(1, p)) * 0.2, "Füge Text hinzu …");
+      };
+      ff.on("progress", handler);
+
+      await ff.exec([
+        "-i", mergedName,
+        "-vf", drawtextFilter,
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", crf,
+        "-pix_fmt", "yuv420p",
+        "-c:a", "copy",
+        "-movflags", "+faststart",
+        "final.mp4",
+      ]);
+      ff.off("progress", handler);
+      await ff.deleteFile(mergedName).catch(() => {});
+      finalName = "final.mp4";
+      progress += 0.2;
+    }
+
+    setProgress(0.98, "Lese fertiges Video …");
+    const data = await ff.readFile(finalName);
+    const blob = new Blob([data.buffer], { type: "video/mp4" });
+    const url = URL.createObjectURL(blob);
+
+    resultVideo.src = url;
+    downloadLink.href = url;
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    downloadLink.setAttribute("download", `clipcut-${stamp}.mp4`);
+    resultEl.hidden = false;
+
+    setProgress(1, "Fertig! 🎉");
+    await ff.deleteFile(finalName).catch(() => {});
+  } catch (err) {
+    console.error(err);
+    alert("Export fehlgeschlagen: " + err.message + "\n\nTipp: bei sehr großen/vielen 4K-Clips kann dem Browser der Speicher ausgehen — versuche kürzere Clips oder eine niedrigere Auflösung.");
+    progressWrap.hidden = true;
+  } finally {
+    exportBtn.disabled = false;
+  }
+}
+
+exportBtn.addEventListener("click", runExport);
+
+/* ---------------------------------------------------------------------- */
+/* Offline support (service worker)                                       */
+/* ---------------------------------------------------------------------- */
+
+async function setupOfflineSupport() {
+  const statusEl = document.getElementById("offline-status");
+  if (!statusEl) return;
+
+  if (!("serviceWorker" in navigator)) {
+    statusEl.textContent = "Offline-Modus wird von diesem Browser nicht unterstützt.";
+    statusEl.classList.add("error");
+    return;
+  }
+
+  try {
+    const reg = await navigator.serviceWorker.register("./sw.js");
+
+    const markReady = () => {
+      statusEl.textContent = "✓ Offline-bereit — funktioniert jetzt auch ohne Internet (z. B. im Flugmodus).";
+      statusEl.classList.add("ready");
+    };
+
+    if (navigator.serviceWorker.controller) {
+      // Already controlled by a previously installed worker.
+      markReady();
+    } else {
+      // First visit: wait for this registration to finish installing & activating.
+      statusEl.textContent = "Lädt alles einmalig herunter, damit es danach offline funktioniert …";
+      navigator.serviceWorker.addEventListener("controllerchange", markReady, { once: true });
+      if (reg.installing || reg.waiting) {
+        (reg.installing || reg.waiting).addEventListener("statechange", (e) => {
+          if (e.target.state === "activated") markReady();
+        });
+      } else if (reg.active) {
+        markReady();
+      }
+    }
+  } catch (err) {
+    console.error("Service worker registration failed:", err);
+    statusEl.textContent = "Offline-Modus konnte nicht aktiviert werden — die App funktioniert trotzdem online.";
+    statusEl.classList.add("error");
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Init                                                                    */
+/* ---------------------------------------------------------------------- */
+
+showPanelsAsNeeded();
+setupOfflineSupport();

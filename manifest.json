@@ -1,0 +1,16 @@
+{
+  "name": "ClipCut — Schneiden · Zusammenfügen · Text",
+  "short_name": "ClipCut",
+  "description": "Videos schneiden, zusammenfügen und mit Text versehen — komplett offline-fähig, bis 4K.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0e0f13",
+  "theme_color": "#0e0f13",
+  "orientation": "any",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

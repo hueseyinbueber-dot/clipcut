@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ClipCut — Schneiden · Zusammenfügen · Text</title>
+<meta name="description" content="Schneide, füge Videos zusammen und füge Text hinzu — komplett im Browser, in bis zu 4K." />
+<link rel="stylesheet" href="styles.css" />
+<link rel="icon" href="icons/icon-192.png" />
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+<link rel="manifest" href="manifest.json" />
+<meta name="theme-color" content="#0e0f13" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="ClipCut" />
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark">✂️</span>
+    <span class="brand-name">ClipCut</span>
+  </div>
+  <p class="brand-tag">Schneiden · Zusammenfügen · Text — direkt im Browser, bis 4K</p>
+</header>
+
+<main class="app">
+
+  <!-- STEP 1: Upload -->
+  <section class="panel" id="panel-upload">
+    <h2><span class="step">1</span> Videos hinzufügen</h2>
+    <label class="dropzone" id="dropzone" for="file-input">
+      <input type="file" id="file-input" accept="video/*" multiple hidden />
+      <div class="dropzone-inner">
+        <div class="dropzone-icon">📁</div>
+        <p><strong>Videos hierher ziehen</strong> oder klicken zum Auswählen</p>
+        <p class="hint">MP4, MOV, WebM … mehrere Dateien möglich</p>
+      </div>
+    </label>
+  </section>
+
+  <!-- STEP 2: Timeline (live combined preview + trim + reorder) -->
+  <section class="panel panel-timeline" id="panel-clips" hidden>
+    <h2><span class="step">2</span> Schneiden &amp; Reihenfolge festlegen</h2>
+    <p class="section-hint">Die Vorschau zeigt alle Clips so, wie sie zusammengeschnitten werden. Ziehe an den Rändern eines Clips, um zu trimmen, oder am ⠿-Griff, um die Reihenfolge zu ändern.</p>
+
+    <div class="master-preview">
+      <video id="master-video" class="master-video" playsinline></video>
+      <div id="master-empty" class="master-empty">Video hinzufügen, um die Vorschau zu sehen</div>
+    </div>
+
+    <div class="master-controls">
+      <button type="button" id="master-play-btn" class="master-play-btn" title="Abspielen">▶</button>
+      <span id="master-time" class="master-time">0:00.0 / 0:00.0</span>
+    </div>
+
+    <div class="timeline-scroll" id="timeline-scroll">
+      <div class="timeline-track" id="timeline-track">
+        <div class="segments-layer" id="segments-layer"></div>
+        <div class="timeline-playhead" id="timeline-playhead"></div>
+      </div>
+    </div>
+
+    <label class="add-more" for="file-input">+ weitere Videos hinzufügen</label>
+  </section>
+
+  <!-- STEP 3: Text overlays -->
+  <section class="panel" id="panel-text" hidden>
+    <h2><span class="step">3</span> Text hinzufügen <span class="optional">(optional)</span></h2>
+    <div id="text-list" class="text-list"></div>
+    <button type="button" id="add-text-btn" class="btn btn-secondary">+ Textfeld hinzufügen</button>
+  </section>
+
+  <!-- STEP 4: Export -->
+  <section class="panel" id="panel-export" hidden>
+    <h2><span class="step">4</span> Exportieren</h2>
+    <p class="section-hint">Alles läuft lokal auf deinem Gerät (keine Server-Kosten). 4K ist am rechenintensivsten — bei längeren Videos ist 1080p/2K spürbar schneller.</p>
+
+    <div class="export-row">
+      <label for="quality-select">Qualität / Auflösung</label>
+      <select id="quality-select">
+        <option value="2160" selected>4K (3840×2160) — maximale Qualität</option>
+        <option value="1440">2K (2560×1440)</option>
+        <option value="1080">Full HD (1920×1080)</option>
+        <option value="auto">Automatisch (größte Quelle)</option>
+      </select>
+    </div>
+
+    <div class="export-row">
+      <label for="crf-select">Komprimierung</label>
+      <select id="crf-select">
+        <option value="16">Verlustfrei-nah (größte Datei)</option>
+        <option value="18" selected>Hoch (empfohlen)</option>
+        <option value="23">Mittel (kleinere Datei)</option>
+      </select>
+    </div>
+
+    <button type="button" id="export-btn" class="btn btn-primary">🎬 Video exportieren</button>
+
+    <div id="progress-wrap" class="progress-wrap" hidden>
+      <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
+      <p id="progress-label" class="progress-label">Bereite vor …</p>
+    </div>
+
+    <div id="result" class="result" hidden>
+      <video id="result-video" controls playsinline></video>
+      <a id="download-link" class="btn btn-primary" download="clipcut-export.mp4">⬇ Video herunterladen</a>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer">
+  <p>Alles läuft lokal in deinem Browser — es werden keine Videos hochgeladen oder gespeichert.</p>
+  <p id="offline-status" class="offline-status">Lade Offline-Unterstützung …</p>
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
