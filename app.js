@@ -26,6 +26,7 @@ const dropzone = $("#dropzone");
 const panelClips = $("#panel-clips");
 const panelText = $("#panel-text");
 const panelExport = $("#panel-export");
+const masterPreview = $("#master-preview");
 const masterVideo = $("#master-video");
 const masterEmpty = $("#master-empty");
 const masterPlayBtn = $("#master-play-btn");
@@ -250,6 +251,7 @@ function renderTimeline() {
     masterEmpty.hidden = false;
     masterVideo.removeAttribute("src");
     masterVideo.removeAttribute("data-clip-id");
+    masterPreview.style.aspectRatio = "";
     masterGlobalTime = 0;
     masterTimeEl.textContent = "0:00.0 / 0:00.0";
     timelinePlayhead.style.left = "0px";
@@ -447,11 +449,20 @@ function clipAtGlobalTime(t) {
   return null;
 }
 
+// Match the preview box's own shape to the clip being shown (portrait phone
+// video gets a tall/narrow box, landscape gets a wide one) instead of forcing
+// everything into a fixed 16:9 frame with big black bars.
+function updatePreviewAspect(clip) {
+  if (!clip || !clip.width || !clip.height) return;
+  masterPreview.style.aspectRatio = `${clip.width} / ${clip.height}`;
+}
+
 function previewClipAt(clip, localTime) {
   pauseMaster();
   const idx = clips.indexOf(clip);
   if (idx === -1) return;
   masterCurrentClipIdx = idx;
+  updatePreviewAspect(clip);
   const setTime = () => {
     masterVideo.currentTime = localTime;
   };
@@ -473,6 +484,7 @@ function seekMasterTo(globalTime, { resumePlaying } = {}) {
   const hit = clipAtGlobalTime(globalTime);
   if (!hit) return;
   masterCurrentClipIdx = hit.idx;
+  updatePreviewAspect(hit.clip);
   const applySeek = () => {
     masterVideo.currentTime = hit.localTime;
     if (resumePlaying) tryPlayMaster();
@@ -544,6 +556,7 @@ function masterTick() {
       if (masterCurrentClipIdx < clips.length - 1) {
         masterCurrentClipIdx++;
         const nextClip = clips[masterCurrentClipIdx];
+        updatePreviewAspect(nextClip);
         masterVideo.src = nextClip.url;
         masterVideo.dataset.clipId = String(nextClip.id);
         masterVideo.addEventListener(

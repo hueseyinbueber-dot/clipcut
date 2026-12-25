@@ -118,7 +118,8 @@ body {
 .master-preview {
   position: relative;
   width: 100%;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 16 / 9; /* default/fallback; overridden inline per-clip by app.js to match hochkant/breitbild */
+  max-height: 72vh;
   border-radius: 10px;
   overflow: hidden;
   background: #000;

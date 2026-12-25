@@ -3,7 +3,7 @@
 //
 // Bump CACHE_NAME whenever any precached file changes, so returning visitors
 // pick up the update instead of being stuck on an old cached version.
-const CACHE_NAME = "clipcut-cache-v4";
+const CACHE_NAME = "clipcut-cache-v5";
 
 // This deployment loads the FFmpeg engine (core.js + the ~33 MB core.wasm)
 // from jsDelivr instead of hosting it in this repo (see app.js for why).
