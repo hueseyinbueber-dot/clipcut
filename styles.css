@@ -277,14 +277,16 @@ body {
 }
 
 .timeline-scroll {
-  overflow-x: auto;
-  overflow-y: hidden;
-  -webkit-overflow-scrolling: touch;
+  position: relative;
+  overflow: hidden;
   padding-bottom: 6px;
   margin: 0 -4px;
   padding-left: 4px;
   padding-right: 4px;
+  touch-action: none;
+  cursor: grab;
 }
+.timeline-scroll.panning { cursor: grabbing; }
 .timeline-track {
   position: relative;
   height: 76px;
@@ -394,6 +396,7 @@ body {
 
 .timeline-playhead {
   position: absolute;
+  left: 50%;
   top: -2px;
   bottom: -2px;
   width: 2px;
@@ -401,7 +404,7 @@ body {
   box-shadow: 0 0 6px rgba(255,255,255,.9);
   z-index: 5;
   pointer-events: none;
-  transform: translateX(-1px);
+  transform: translateX(-50%);
 }
 
 .add-more {

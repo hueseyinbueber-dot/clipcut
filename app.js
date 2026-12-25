@@ -239,7 +239,6 @@ let masterPlaying = false;
 let masterCurrentClipIdx = -1;
 let masterRafId = null;
 let cumulativeStarts = []; // [idx] -> seconds where that clip's trimmed range starts on the global timeline
-let scrubbingTrack = false;
 
 function seekVideoTo(video, t) {
   return new Promise((resolve) => {
@@ -314,7 +313,7 @@ function renderTimeline() {
     masterPreview.style.removeProperty("--ar-h");
     masterGlobalTime = 0;
     masterTimeEl.textContent = "0:00.0 / 0:00.0";
-    timelinePlayhead.style.left = "0px";
+    applyTimelineTransform();
     timelineTrack.style.width = "0px";
     timelineRuler.innerHTML = "";
     timelineRuler.style.width = "0px";
@@ -403,10 +402,28 @@ function layoutTimeline() {
   timelineTrack.style.width = total * PPS + 4 + "px";
   masterTimeEl.textContent = `${fmtTime(Math.min(masterGlobalTime, total))} / ${fmtTime(total)}`;
   renderRuler(total);
+  applyTimelineTransform();
+}
+
+/* ---- CapCut-style scrubbing: the playhead is a fixed vertical line pinned
+   at the horizontal center of the timeline viewport (#timeline-playhead,
+   positioned via pure CSS), and the filmstrip + ruler are what move — shifted
+   left/right together by this transform so that the clip's current-time
+   point always lands exactly under that fixed line. This is driven entirely
+   by masterGlobalTime (no native scrollLeft involved), so every place that
+   changes masterGlobalTime must call this afterwards to keep the picture in
+   sync. Dragging the filmstrip (see the pointer handlers below) just changes
+   masterGlobalTime and calls seekMasterTo, which already calls this. ---- */
+
+function applyTimelineTransform() {
+  const offsetPx = masterGlobalTime * PPS;
+  const tx = `translateX(calc(50% - ${offsetPx}px))`;
+  timelineTrack.style.transform = tx;
+  timelineRuler.style.transform = tx;
 }
 
 /* ---- Ruler: a row of timecodes above the filmstrip, kept in horizontal
-   sync with it via a mirrored scroll listener (see wiring below). ---- */
+   sync with the filmstrip via the shared transform above. ---- */
 
 function fmtRulerTime(t) {
   const m = Math.floor(t / 60);
@@ -517,53 +534,55 @@ function wireSegmentInteractions(seg, clip) {
   });
 }
 
-/* ---- Scrubbing: drag directly on the track background to seek. A plain
-   tap (no drag) on a clip instead *selects* it — like CapCut, where tapping
-   a clip highlights it and reveals a Teilen/Löschen action bar instead of
-   moving the playhead. We distinguish "tap" from "drag" by movement
-   distance, deciding only on pointerup so a drag that starts on a clip can
-   still scrub normally. ---- */
+/* ---- Scrubbing: drag the filmstrip itself left/right under the fixed
+   center playhead, like CapCut's "film reel" scrubber — dragging right
+   reveals earlier footage (time decreases), dragging left reveals later
+   footage (time increases). This reads as a direct, precise swipe gesture
+   instead of having to land a tap on one exact pixel. A plain tap (no drag)
+   on a clip instead *selects* it, revealing the Teilen/Löschen action bar.
+   We distinguish "tap" from "drag" by movement distance, deciding only on
+   pointerup so a drag that starts on a clip can still scrub normally.
+   Handlers are on #timeline-scroll (the viewport), not #timeline-track (the
+   content being transformed), so dragging still works over any empty margin
+   before the first / after the last clip within the visible viewport. ---- */
 
-let trackPointerDownAt = null; // {x, y} where this pointer went down
-let trackPointerMoved = false;
+let dragStartX = null;
+let dragStartTime = 0;
+let dragMoved = false;
 
-timelineTrack.addEventListener("pointerdown", (e) => {
+timelineScroll.addEventListener("pointerdown", (e) => {
   if (e.target.closest(".segment-handle, .segment-drag-handle, .segment-remove")) return;
   if (!clips.length) return;
   pauseMaster();
-  scrubbingTrack = true;
-  trackPointerDownAt = { x: e.clientX, y: e.clientY };
-  trackPointerMoved = false;
-  timelineTrack.setPointerCapture(e.pointerId);
+  dragStartX = e.clientX;
+  dragStartTime = masterGlobalTime;
+  dragMoved = false;
+  timelineScroll.setPointerCapture(e.pointerId);
+  timelineScroll.classList.add("panning");
 });
-timelineTrack.addEventListener("pointermove", (e) => {
-  if (!scrubbingTrack) return;
-  if (!trackPointerMoved && trackPointerDownAt) {
-    const dx = e.clientX - trackPointerDownAt.x;
-    const dy = e.clientY - trackPointerDownAt.y;
-    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) trackPointerMoved = true;
+timelineScroll.addEventListener("pointermove", (e) => {
+  if (dragStartX == null) return;
+  const dx = e.clientX - dragStartX;
+  if (!dragMoved && Math.abs(dx) > 4) dragMoved = true;
+  if (dragMoved) {
+    const t = Math.max(0, Math.min(totalDuration(), dragStartTime - dx / PPS));
+    masterGlobalTime = t;
+    seekMasterTo(t, { resumePlaying: false });
   }
-  if (trackPointerMoved) handleScrub(e);
 });
-timelineTrack.addEventListener("pointerup", (e) => {
-  scrubbingTrack = false;
+timelineScroll.addEventListener("pointerup", (e) => {
   try {
-    timelineTrack.releasePointerCapture(e.pointerId);
+    timelineScroll.releasePointerCapture(e.pointerId);
   } catch {}
-  if (!trackPointerMoved) {
+  timelineScroll.classList.remove("panning");
+  if (!dragMoved) {
     // A plain tap, not a drag: select the clip under the pointer (or
     // deselect if it somehow missed every segment) instead of seeking.
     const hit = document.elementFromPoint(e.clientX, e.clientY);
     const segEl = hit && hit.closest(".clip-segment");
     selectClip(segEl ? Number(segEl.dataset.clipId) : null);
   }
-  trackPointerDownAt = null;
-});
-
-// Keep the timecode ruler horizontally aligned with the filmstrip as the
-// user scrolls the timeline.
-timelineScroll.addEventListener("scroll", () => {
-  timelineRulerScroll.scrollLeft = timelineScroll.scrollLeft;
+  dragStartX = null;
 });
 
 // "Teilen" (Split): splits the selected clip exactly at the current
@@ -586,14 +605,6 @@ splitClipBtn.addEventListener("click", () => {
 deleteClipBtn.addEventListener("click", () => {
   if (selectedClipId != null) deleteClip(selectedClipId);
 });
-
-function handleScrub(e) {
-  const rect = timelineTrack.getBoundingClientRect();
-  const x = e.clientX - rect.left;
-  const t = Math.max(0, Math.min(totalDuration(), x / PPS));
-  masterGlobalTime = t;
-  seekMasterTo(t, { resumePlaying: false });
-}
 
 /* ---- Master preview playback engine ---- */
 
@@ -641,7 +652,7 @@ function previewClipAt(clip, localTime) {
   masterGlobalTime = cum + Math.max(0, localTime - clip.start);
   const total = totalDuration();
   masterTimeEl.textContent = `${fmtTime(masterGlobalTime)} / ${fmtTime(total)}`;
-  timelinePlayhead.style.left = masterGlobalTime * PPS + "px";
+  applyTimelineTransform();
 }
 
 function seekMasterTo(globalTime, { resumePlaying } = {}) {
@@ -674,17 +685,11 @@ function syncBgAudioTime(globalTime) {
 function updateMasterUI(t) {
   const total = totalDuration();
   masterTimeEl.textContent = `${fmtTime(Math.max(0, t))} / ${fmtTime(total)}`;
-  timelinePlayhead.style.left = Math.max(0, t) * PPS + "px";
-
-  // Auto-scroll to keep the playhead visible during playback.
-  if (masterPlaying) {
-    const playheadPx = t * PPS;
-    const viewLeft = timelineScroll.scrollLeft;
-    const viewRight = viewLeft + timelineScroll.clientWidth;
-    if (playheadPx < viewLeft + 20 || playheadPx > viewRight - 20) {
-      timelineScroll.scrollLeft = Math.max(0, playheadPx - timelineScroll.clientWidth * 0.3);
-    }
-  }
+  // The fixed-center-playhead transform (applyTimelineTransform) always keeps
+  // the current time centered, so no separate auto-scroll-near-edges logic
+  // is needed here anymore — it was only ever working around the old
+  // moving-playhead-on-a-static-filmstrip design.
+  applyTimelineTransform();
 }
 
 function tryPlayMaster() {

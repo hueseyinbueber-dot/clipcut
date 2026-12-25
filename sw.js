@@ -13,7 +13,7 @@
 // number: a changed query string is a brand-new URL to the CDN, so it can
 // never return a stale cached copy. Bump BOTH this number and the ?v= in
 // index.html + PRECACHE_URLS together whenever app.js or styles.css change.
-const CACHE_NAME = "clipcut-cache-v9";
+const CACHE_NAME = "clipcut-cache-v10";
 
 // This deployment loads the FFmpeg engine (core.js + the ~33 MB core.wasm)
 // from jsDelivr instead of hosting it in this repo (see app.js for why).
@@ -25,8 +25,8 @@ const CORE_WASM_URL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm
 const PRECACHE_URLS = [
   "./",
   "./index.html",
-  "./styles.css?v=9",
-  "./app.js?v=9",
+  "./styles.css?v=10",
+  "./app.js?v=10",
   "./manifest.json",
   "./assets/font.ttf",
   "./vendor/ffmpeg/esm/index.js",
