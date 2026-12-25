@@ -10,7 +10,12 @@ import { fetchFile, toBlobURL } from "./vendor/util/esm/index.js";
 
 let clips = [];     // { id, file, url, name, duration, width, height, start, end }
 let texts = [];     // { id, text, start, end, position, color, size, box }
+let bgAudio = null; // { id, file, url, name, duration, volume } — optional background track
 let nextId = 1;
+
+const masterAudioEl = new Audio();
+masterAudioEl.loop = true;
+masterAudioEl.preload = "auto";
 
 let ffmpeg = null;
 let ffmpegReady = false;
@@ -23,20 +28,32 @@ const $ = (sel) => document.querySelector(sel);
 
 const fileInput = $("#file-input");
 const dropzone = $("#dropzone");
-const panelClips = $("#panel-clips");
-const panelText = $("#panel-text");
-const panelExport = $("#panel-export");
+const landingEl = $("#landing");
+const editorEl = $("#editor");
+const closeBtn = $("#close-btn");
 const masterPreview = $("#master-preview");
 const masterVideo = $("#master-video");
 const masterEmpty = $("#master-empty");
 const masterPlayBtn = $("#master-play-btn");
 const masterTimeEl = $("#master-time");
+const timelineRulerScroll = $("#timeline-ruler-scroll");
+const timelineRuler = $("#timeline-ruler");
 const timelineScroll = $("#timeline-scroll");
 const timelineTrack = $("#timeline-track");
 const segmentsLayer = $("#segments-layer");
 const timelinePlayhead = $("#timeline-playhead");
+const audioInput = $("#audio-input");
+const audioQuickrow = $("#audio-quickrow");
+const panelAudio = $("#panel-audio");
+const audioTrackNameEl = $("#audio-track-name");
+const audioRemoveBtn = $("#audio-remove-btn");
+const audioVolumeInput = $("#audio-volume");
+const audioVolumeLabel = $("#audio-volume-label");
+const textQuickrow = $("#text-quickrow");
+const panelText = $("#panel-text");
 const textListEl = $("#text-list");
 const addTextBtn = $("#add-text-btn");
+const addTextMoreBtn = $("#add-text-more-btn");
 const exportBtn = $("#export-btn");
 const qualitySelect = $("#quality-select");
 const crfSelect = $("#crf-select");
@@ -85,11 +102,27 @@ function escDrawtext(s) {
     .replace(/%/g, "%%");
 }
 
-function showPanelsAsNeeded() {
+function updateEditorVisibility() {
   const hasClips = clips.length > 0;
-  panelClips.hidden = !hasClips;
-  panelText.hidden = !hasClips;
-  panelExport.hidden = !hasClips;
+  landingEl.hidden = hasClips;
+  editorEl.hidden = !hasClips;
+}
+
+function updateAudioUI() {
+  const has = !!bgAudio;
+  audioQuickrow.hidden = has;
+  panelAudio.hidden = !has;
+  if (has) {
+    audioTrackNameEl.textContent = bgAudio.name;
+    audioVolumeInput.value = String(bgAudio.volume);
+    audioVolumeLabel.textContent = String(bgAudio.volume);
+  }
+}
+
+function updateTextUI() {
+  const has = texts.length > 0;
+  textQuickrow.hidden = has;
+  panelText.hidden = !has;
 }
 
 function totalDuration() {
@@ -118,7 +151,7 @@ async function addFiles(fileList) {
         filmstripURL: null,
       };
       clips.push(clip);
-      showPanelsAsNeeded();
+      updateEditorVisibility();
       renderTimeline();
       // Generate the filmstrip thumbnail in the background, then re-layout
       // once it's ready (layout alone is cheap — no DOM rebuild needed).
@@ -129,7 +162,7 @@ async function addFiles(fileList) {
       alert(err.message);
     }
   }
-  showPanelsAsNeeded();
+  updateEditorVisibility();
   renderTimeline();
 }
 
@@ -152,6 +185,28 @@ fileInput.addEventListener("change", (e) => {
 );
 dropzone.addEventListener("drop", (e) => {
   if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+});
+
+/* ---- Close button: discard the whole project and go back to upload ---- */
+
+closeBtn.addEventListener("click", () => {
+  if (clips.length && !confirm("Projekt verwerfen? Alle Clips, Audio und Texte gehen verloren.")) return;
+  pauseMaster();
+  clips.forEach((c) => URL.revokeObjectURL(c.url));
+  clips = [];
+  texts = [];
+  if (bgAudio) {
+    masterAudioEl.pause();
+    masterAudioEl.removeAttribute("src");
+    URL.revokeObjectURL(bgAudio.url);
+    bgAudio = null;
+  }
+  renderTimeline();
+  renderTexts();
+  updateAudioUI();
+  updateEditorVisibility();
+  resultEl.hidden = true;
+  progressWrap.hidden = true;
 });
 
 /* ---------------------------------------------------------------------- */
@@ -257,6 +312,10 @@ function renderTimeline() {
     masterTimeEl.textContent = "0:00.0 / 0:00.0";
     timelinePlayhead.style.left = "0px";
     timelineTrack.style.width = "0px";
+    timelineRuler.innerHTML = "";
+    timelineRuler.style.width = "0px";
+    masterAudioEl.pause();
+    masterAudioEl.currentTime = 0;
     return;
   }
   masterEmpty.hidden = true;
@@ -311,6 +370,29 @@ function layoutTimeline() {
   const total = Math.max(cum, 0.1);
   timelineTrack.style.width = total * PPS + 4 + "px";
   masterTimeEl.textContent = `${fmtTime(Math.min(masterGlobalTime, total))} / ${fmtTime(total)}`;
+  renderRuler(total);
+}
+
+/* ---- Ruler: a row of timecodes above the filmstrip, kept in horizontal
+   sync with it via a mirrored scroll listener (see wiring below). ---- */
+
+function fmtRulerTime(t) {
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function renderRuler(total) {
+  timelineRuler.style.width = total * PPS + 4 + "px";
+  // Pick the smallest power-of-two-ish interval (in seconds) whose on-screen
+  // spacing is still wide enough for labels not to overlap.
+  let interval = 1;
+  while (interval * PPS < 46) interval *= 2;
+  const marks = [];
+  for (let t = 0; t <= total + 0.001; t += interval) marks.push(t);
+  timelineRuler.innerHTML = marks
+    .map((t) => `<span class="ruler-tick" style="left:${(t * PPS).toFixed(1)}px">${fmtRulerTime(t)}</span>`)
+    .join("");
 }
 
 /* ---- Per-segment interactions: trim handles, reorder-drag, remove ---- */
@@ -358,7 +440,7 @@ function wireSegmentInteractions(seg, clip) {
   removeBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     clips = clips.filter((c) => c.id !== clip.id);
-    showPanelsAsNeeded();
+    updateEditorVisibility();
     renderTimeline();
   });
 
@@ -423,6 +505,12 @@ timelineTrack.addEventListener("pointerup", (e) => {
   try {
     timelineTrack.releasePointerCapture(e.pointerId);
   } catch {}
+});
+
+// Keep the timecode ruler horizontally aligned with the filmstrip as the
+// user scrolls the timeline.
+timelineScroll.addEventListener("scroll", () => {
+  timelineRulerScroll.scrollLeft = timelineScroll.scrollLeft;
 });
 
 function handleScrub(e) {
@@ -501,6 +589,12 @@ function seekMasterTo(globalTime, { resumePlaying } = {}) {
     masterVideo.addEventListener("loadedmetadata", applySeek, { once: true });
   }
   updateMasterUI(globalTime);
+  syncBgAudioTime(globalTime);
+}
+
+function syncBgAudioTime(globalTime) {
+  if (!bgAudio || !(bgAudio.duration > 0)) return;
+  masterAudioEl.currentTime = Math.max(0, globalTime) % bgAudio.duration;
 }
 
 function updateMasterUI(t) {
@@ -536,6 +630,10 @@ function playMaster() {
   masterPlayBtn.textContent = "⏸";
   if (masterGlobalTime >= totalDuration() - 0.02) masterGlobalTime = 0;
   seekMasterTo(masterGlobalTime, { resumePlaying: true });
+  if (bgAudio) {
+    syncBgAudioTime(masterGlobalTime);
+    masterAudioEl.play().catch(() => {});
+  }
   cancelAnimationFrame(masterRafId);
   masterRafId = requestAnimationFrame(masterTick);
 }
@@ -545,6 +643,7 @@ function pauseMaster() {
   masterPlaying = false;
   masterPlayBtn.textContent = "▶";
   masterVideo.pause();
+  masterAudioEl.pause();
   cancelAnimationFrame(masterRafId);
 }
 
@@ -559,6 +658,7 @@ function masterTick() {
         masterCurrentClipIdx++;
         const nextClip = clips[masterCurrentClipIdx];
         updatePreviewAspect(nextClip);
+        syncBgAudioTime(masterGlobalTime);
         masterVideo.src = nextClip.url;
         masterVideo.dataset.clipId = String(nextClip.id);
         masterVideo.addEventListener(
@@ -610,6 +710,7 @@ function addTextEntry() {
 }
 
 function renderTexts() {
+  updateTextUI();
   textListEl.innerHTML = "";
   texts.forEach((t) => {
     const card = document.createElement("div");
@@ -669,6 +770,56 @@ function renderTexts() {
 }
 
 addTextBtn.addEventListener("click", addTextEntry);
+addTextMoreBtn.addEventListener("click", addTextEntry);
+
+/* ---------------------------------------------------------------------- */
+/* Background audio track (optional, mixed in at export + live preview)   */
+/* ---------------------------------------------------------------------- */
+
+function loadAudioMeta(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const a = document.createElement("audio");
+    a.preload = "metadata";
+    a.src = url;
+    a.onloadedmetadata = () => resolve({ url, duration: a.duration });
+    a.onerror = () => reject(new Error("Audio konnte nicht gelesen werden: " + file.name));
+  });
+}
+
+audioInput.addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const meta = await loadAudioMeta(file);
+    if (bgAudio) URL.revokeObjectURL(bgAudio.url);
+    bgAudio = { id: nextId++, file, url: meta.url, name: file.name, duration: meta.duration, volume: 100 };
+    masterAudioEl.src = bgAudio.url;
+    masterAudioEl.volume = Math.min(1, bgAudio.volume / 100);
+    syncBgAudioTime(masterGlobalTime);
+    if (masterPlaying) masterAudioEl.play().catch(() => {});
+    updateAudioUI();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+audioRemoveBtn.addEventListener("click", () => {
+  if (!bgAudio) return;
+  masterAudioEl.pause();
+  masterAudioEl.removeAttribute("src");
+  URL.revokeObjectURL(bgAudio.url);
+  bgAudio = null;
+  updateAudioUI();
+});
+
+audioVolumeInput.addEventListener("input", (e) => {
+  if (!bgAudio) return;
+  bgAudio.volume = parseInt(e.target.value, 10) || 0;
+  audioVolumeLabel.textContent = String(bgAudio.volume);
+  masterAudioEl.volume = Math.min(1, bgAudio.volume / 100);
+});
 
 /* ---------------------------------------------------------------------- */
 /* ffmpeg.wasm pipeline                                                    */
@@ -828,6 +979,44 @@ async function runExport() {
       progress += 0.2;
     }
 
+    // 4) Mix in the optional background audio track (looped to cover the
+    // whole video if it's shorter, mixed under the clips' own audio).
+    if (bgAudio) {
+      setProgress(Math.max(progress, 0.9), "Füge Audio hinzu …");
+      const audioExt = (bgAudio.file.name.split(".").pop() || "mp3").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp3";
+      const audioInName = `music.${audioExt}`;
+      await ff.writeFile(audioInName, await fetchFile(bgAudio.file));
+      const vol = Math.max(0, (bgAudio.volume ?? 100) / 100);
+      const mixedName = "withaudio.mp4";
+      const mixArgs = (withOriginal) => [
+        "-i", finalName,
+        "-stream_loop", "-1",
+        "-i", audioInName,
+        "-filter_complex",
+        withOriginal
+          ? `[1:a]volume=${vol}[music];[0:a][music]amix=inputs=2:duration=first:dropout_transition=0[aout]`
+          : `[1:a]volume=${vol}[aout]`,
+        "-map", "0:v",
+        "-map", "[aout]",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-shortest",
+        mixedName,
+      ];
+      try {
+        await ff.exec(mixArgs(true));
+      } catch {
+        // The source clips likely have no audio stream to mix with ([0:a]
+        // doesn't exist) — fall back to using the uploaded track on its own.
+        await ff.deleteFile(mixedName).catch(() => {});
+        await ff.exec(mixArgs(false));
+      }
+      await ff.deleteFile(finalName).catch(() => {});
+      await ff.deleteFile(audioInName).catch(() => {});
+      finalName = mixedName;
+    }
+
     setProgress(0.98, "Lese fertiges Video …");
     const data = await ff.readFile(finalName);
     const blob = new Blob([data.buffer], { type: "video/mp4" });
@@ -900,5 +1089,7 @@ async function setupOfflineSupport() {
 /* Init                                                                    */
 /* ---------------------------------------------------------------------- */
 
-showPanelsAsNeeded();
+updateEditorVisibility();
+updateAudioUI();
+updateTextUI();
 setupOfflineSupport();
