@@ -513,6 +513,33 @@ timelineScroll.addEventListener("scroll", () => {
   timelineRulerScroll.scrollLeft = timelineScroll.scrollLeft;
 });
 
+// Double-click/double-tap a clip to split it in two at that point, like
+// CapCut's split tool. Delegated on timelineTrack rather than each segment:
+// its own pointerdown handler above calls setPointerCapture for scrubbing,
+// which retargets the browser's synthetic click/dblclick events to
+// timelineTrack itself (and, since the event path is then just the capturing
+// element, it never even bubbles through segmentsLayer) — so a listener
+// anywhere deeper would never fire. elementFromPoint does a real hit-test
+// to find out which segment was actually under the cursor.
+timelineTrack.addEventListener("dblclick", (e) => {
+  const hit = document.elementFromPoint(e.clientX, e.clientY);
+  if (!hit || hit.closest(".segment-handle, .segment-drag-handle, .segment-remove")) return;
+  const segEl = hit.closest(".clip-segment");
+  if (!segEl) return;
+  const clipId = Number(segEl.dataset.clipId);
+  const idx = clips.findIndex((c) => c.id === clipId);
+  if (idx === -1) return;
+  const clip = clips[idx];
+  const rect = segEl.getBoundingClientRect();
+  const splitAt = clip.start + (e.clientX - rect.left) / PPS;
+  if (splitAt <= clip.start + MIN_CLIP_SEC || splitAt >= clip.end - MIN_CLIP_SEC) return;
+  pauseMaster();
+  const newClip = { ...clip, id: nextId++, start: splitAt };
+  clip.end = splitAt;
+  clips.splice(idx + 1, 0, newClip);
+  renderTimeline();
+});
+
 function handleScrub(e) {
   const rect = timelineTrack.getBoundingClientRect();
   const x = e.clientX - rect.left;
