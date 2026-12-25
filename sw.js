@@ -3,6 +3,16 @@
 //
 // Bump CACHE_NAME whenever any precached file changes, so returning visitors
 // pick up the update instead of being stuck on an old cached version.
+//
+// GitHub Pages' CDN also caches each exact file URL for several minutes
+// (Cache-Control: max-age=600) and does NOT reliably purge that on a new
+// deploy — the old file can keep being served at the same bare URL for a
+// while after pushing a fix. To make updates actually take effect right
+// away, app.js and styles.css are requested with a "?v=N" query string (see
+// index.html and PRECACHE_URLS below) that always matches this version
+// number: a changed query string is a brand-new URL to the CDN, so it can
+// never return a stale cached copy. Bump BOTH this number and the ?v= in
+// index.html + PRECACHE_URLS together whenever app.js or styles.css change.
 const CACHE_NAME = "clipcut-cache-v6";
 
 // This deployment loads the FFmpeg engine (core.js + the ~33 MB core.wasm)
@@ -15,8 +25,8 @@ const CORE_WASM_URL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm
 const PRECACHE_URLS = [
   "./",
   "./index.html",
-  "./styles.css",
-  "./app.js",
+  "./styles.css?v=6",
+  "./app.js?v=6",
   "./manifest.json",
   "./assets/font.ttf",
   "./vendor/ffmpeg/esm/index.js",
